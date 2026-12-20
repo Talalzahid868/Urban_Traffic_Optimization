@@ -1,13 +1,13 @@
 """
 Twitter API Client with automatic key rotation and fallback.
 
-Uses twitterapi.io API with multiple API keys for resilience.
+Uses twitterapi.io keys by default, or a separate opt-in Blipbird client.
 """
 
 import time
 import logging
 from typing import List, Dict, Any, Optional, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -19,11 +19,12 @@ logger = logging.getLogger(__name__)
 class APIKeyState:
     """Tracks state of an API key."""
 
-    key: str
+    key: str = field(repr=False)
     is_active: bool = True
     failure_count: int = 0
     last_failure_time: float = 0.0
     total_requests: int = 0
+    label: str = "configured"
 
     def mark_failure(self):
         """Mark a failure for this key."""
@@ -32,7 +33,7 @@ class APIKeyState:
         if self.failure_count >= 3:
             self.is_active = False
             logger.warning(
-                f"API key ...{self.key[-8:]} deactivated after {self.failure_count} failures"
+                f"API key {self.label} deactivated after {self.failure_count} failures"
             )
 
     def mark_success(self):
@@ -52,7 +53,7 @@ class APIKeyState:
         if not self.is_active and time.time() - self.last_failure_time > cooldown:
             self.is_active = True
             self.failure_count = 0
-            logger.info(f"API key ...{self.key[-8:]} reactivated after cooldown")
+            logger.info(f"API key {self.label} reactivated after cooldown")
             return True
         return False
 
@@ -97,6 +98,7 @@ class TwitterClient:
     """
 
     BASE_URL = "https://api.twitterapi.io"
+    BLIPBIRD_URL = "https://api.blipbird.com"
 
     def __init__(
         self,
@@ -119,7 +121,9 @@ class TwitterClient:
         if not api_keys:
             raise ValueError("At least one API key is required")
 
-        self.key_states = [APIKeyState(key=k) for k in api_keys]
+        self.key_states = [
+            APIKeyState(key=k, label=f"#{i}") for i, k in enumerate(api_keys, 1)
+        ]
         self.current_key_index = 0
         self.max_retries = max_retries
         self.retry_delay = retry_delay
@@ -138,6 +142,15 @@ class TwitterClient:
         self.session.mount("https://", adapter)
 
         logger.info(f"TwitterClient initialized with {len(api_keys)} API keys")
+
+    @classmethod
+    def for_blipbird(cls, key: str) -> "TwitterClient":
+        """Use a dedicated key without rotating through the legacy pool."""
+        if not key.strip():
+            raise ValueError("Missing Blipbird API key")
+        client = cls(api_keys=[key.strip()], max_qps=10)
+        client.BASE_URL = cls.BLIPBIRD_URL
+        return client
 
     def _get_active_key(self) -> APIKeyState:
         """Get the next active API key.
@@ -208,7 +221,7 @@ class TwitterClient:
 
                 headers = {"x-api-key": key_state.key}
 
-                logger.debug(f"Request to {endpoint} with key ...{key_state.key[-8:]}")
+                logger.debug(f"Request to {endpoint} with key {key_state.label}")
 
                 response = self.session.request(
                     method=method,
@@ -217,6 +230,7 @@ class TwitterClient:
                     params=params,
                     json=data,
                     timeout=self.request_timeout,
+                    allow_redirects=False,
                 )
 
                 # Handle response codes
@@ -224,16 +238,21 @@ class TwitterClient:
                     key_state.mark_success()
                     return response.json()
 
+                elif response.status_code == 410 or response.is_redirect or (
+                    self.BASE_URL == self.BLIPBIRD_URL and response.status_code in (400, 402, 403)
+                ):
+                    raise TwitterAPIError(f"Non-retryable HTTP {response.status_code}")
+
                 elif response.status_code == 401:
                     logger.error(
-                        f"Authentication failed for key ...{key_state.key[-8:]}"
+                        f"Authentication failed for key {key_state.label}"
                     )
                     key_state.mark_failure()
                     key_state.is_active = False  # Immediately deactivate invalid key
                     continue
 
                 elif response.status_code == 429:
-                    logger.warning(f"Rate limit hit for key ...{key_state.key[-8:]}")
+                    logger.warning(f"Rate limit hit for key {key_state.label}")
                     key_state.mark_failure()
                     # Exponential backoff
                     time.sleep(self.retry_delay * (2 ** (attempt % 3)))
@@ -241,19 +260,19 @@ class TwitterClient:
 
                 elif response.status_code >= 500:
                     logger.warning(
-                        f"Server error {response.status_code}: {response.text}"
+                        f"Server error {response.status_code}"
                     )
                     time.sleep(self.retry_delay)
                     continue
 
                 else:
-                    error_msg = f"API error {response.status_code}: {response.text}"
+                    error_msg = f"API error {response.status_code}"
                     logger.error(error_msg)
                     last_error = TwitterAPIError(error_msg)
                     key_state.mark_failure()
 
             except requests.exceptions.Timeout:
-                logger.warning(f"Request timeout for key ...{key_state.key[-8:]}")
+                logger.warning(f"Request timeout for key {key_state.label}")
                 key_state.mark_failure()
                 last_error = TwitterAPIError("Request timeout")
 
@@ -384,11 +403,16 @@ class TwitterClient:
         """
         cursor = None
         total_fetched = 0
+        seen_cursors = set()
 
         while total_fetched < max_results:
             response = self.search_tweets(query, query_type, cursor=cursor)
 
-            tweets = response.get("tweets", [])
+            if not isinstance(response, dict) or response.get("status") == "error":
+                raise TwitterAPIError("Search failed")
+            tweets = response.get("tweets")
+            if not isinstance(tweets, list):
+                raise TwitterAPIError("Invalid search page")
             for tweet in tweets:
                 yield tweet
                 total_fetched += 1
@@ -399,6 +423,9 @@ class TwitterClient:
                 break
 
             cursor = response["next_cursor"]
+            if cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
 
     def get_key_stats(self) -> List[Dict[str, Any]]:
         """Get statistics for all API keys.
@@ -408,7 +435,7 @@ class TwitterClient:
         """
         return [
             {
-                "key_suffix": f"...{ks.key[-8:]}",
+                "key_suffix": ks.label if self.BASE_URL == self.BLIPBIRD_URL else f"...{ks.key[-8:]}",
                 "is_active": ks.is_active,
                 "failure_count": ks.failure_count,
                 "total_requests": ks.total_requests,

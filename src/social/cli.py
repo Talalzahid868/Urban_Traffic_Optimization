@@ -124,8 +124,19 @@ def cmd_monitor(args):
     """Monitor real-time tweets."""
     logger.info(f"Starting real-time monitoring with query: {args.query}")
 
-    config = setup_config(args)
-    detector = EventDetector(config, use_zero_shot=args.zero_shot)
+    if args.blipbird:
+        if args.api_keys is not None:
+            raise SystemExit("--api-keys cannot be combined with monitor --blipbird")
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key:
+            raise SystemExit("monitor --blipbird requires BLIPBIRD_API_KEY")
+        # Inject only into this monitor. Never put the new key in Config's X key pool.
+        config = Config()
+        client = TwitterClient.for_blipbird(key)
+    else:
+        config = setup_config(args)
+        client = None
+    detector = EventDetector(config, client=client, use_zero_shot=args.zero_shot)
 
     events_detected = 0
 
@@ -265,6 +276,12 @@ def main():
 
     # Monitor command
     monitor_parser = subparsers.add_parser("monitor", help="Monitor real-time tweets")
+    monitor_parser.add_argument(
+        "--blipbird",
+        action="store_true",
+        help="Use BLIPBIRD_API_KEY for paid search. Pages are billed before "
+             "--max-tweets and local event filtering.",
+    )
     monitor_parser.add_argument(
         "--query",
         type=str,
